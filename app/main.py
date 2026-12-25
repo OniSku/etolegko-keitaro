@@ -196,14 +196,9 @@ def create_app(settings: Settings | None = None, gateway: Keitaro | None = None)
         return await service.change_offer(factory, kt, stream_id, payload, str(idempotency_key))
 
     @app.post("/api/v1/streams/{stream_id}/cancel", dependencies=auth)
-    async def discard(
-        stream_id: int, payload: Revision, session: DB, idempotency_key: Key
-    ) -> dict[str, Any]:
-        return await service.idempotent(
-            session,
-            str(idempotency_key),
-            service.digest({"cancel": stream_id, "body": payload.model_dump()}),
-            lambda: service.cancel(session, stream_id, payload.revision),
+    async def discard(stream_id: int, payload: Revision, idempotency_key: Key) -> dict[str, Any]:
+        return await service.discard_draft(
+            factory, stream_id, payload.revision, str(idempotency_key)
         )
 
     @app.post("/api/v1/streams/{stream_id}/push", dependencies=auth)

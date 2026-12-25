@@ -463,3 +463,222 @@ async def test_discard_during_slow_edit_causes_phase3_revision_conflict(
         refreshed = (await client.get("/api/v1/campaigns/101")).json()["streams"][1]
         assert not refreshed["dirty"]
         assert all(o["offer_id"] != 14 for o in refreshed["offers"])
+
+
+async def test_singleflight_leader_cancellation_returns_409_to_follower(
+    test_database: str,
+) -> None:
+    tracker = Tracker()
+    in_flight = asyncio.Event()
+    release = asyncio.Event()
+    original_handle = tracker.handle
+
+    async def gated_offer(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/offers/14"):
+            in_flight.set()
+            await release.wait()
+        return await original_handle(request)
+
+    gateway = Keitaro(_settings_for(test_database), transport=httpx.MockTransport(gated_offer))
+    async with _test_app_client(test_database, gateway) as (client, _engine):
+        fetched = await client.post(
+            "/api/v1/campaigns/101/fetch", headers={"Idempotency-Key": str(uuid4())}
+        )
+        rev = fetched.json()["streams"][1]["revision"]
+        key = str(uuid4())
+        payload = {"revision": rev, "action": "add", "offer_id": 14}
+
+        leader = asyncio.create_task(
+            client.patch(
+                "/api/v1/streams/502/offers",
+                json=payload,
+                headers={"Idempotency-Key": key},
+            )
+        )
+        await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+
+        follower = asyncio.create_task(
+            client.patch(
+                "/api/v1/streams/502/offers",
+                json=payload,
+                headers={"Idempotency-Key": key},
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+
+        follower_resp = await asyncio.wait_for(follower, timeout=2.0)
+        assert follower_resp.status_code == 409
+        assert (
+            follower_resp.json()["detail"]
+            == "Операция была прервана. Проверьте состояние и повторите запрос."
+        )
+
+        # After the interrupted flight is cleaned up, retrying with the same key succeeds.
+        release.set()
+        retry = await client.patch(
+            "/api/v1/streams/502/offers",
+            json=payload,
+            headers={"Idempotency-Key": key},
+        )
+        assert retry.status_code == 200
+        assert any(o["offer_id"] == 14 for o in retry.json()["offers"])
+
+
+async def test_singleflight_leader_cancellation_replays_persisted_operation(
+    test_database: str,
+) -> None:
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app import service
+
+    engine = create_async_engine(test_database, pool_pre_ping=True)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory.begin() as session:
+            await session.execute(delete(Operation))
+
+        key = str(uuid4())
+        signature = service.digest({"unit": "cancel_replay"})
+        persisted_result = {"id": 502, "status": "ok"}
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def leader_action() -> JSON:
+            started.set()
+            await release.wait()
+            async with factory.begin() as session:
+                session.add(
+                    Operation(
+                        key=key,
+                        request_hash=signature,
+                        state="complete",
+                        result=persisted_result,
+                    )
+                )
+            raise asyncio.CancelledError
+
+        leader = asyncio.create_task(service._singleflight(factory, key, signature, leader_action))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        follower = asyncio.create_task(
+            service._singleflight(factory, key, signature, leader_action)
+        )
+        await asyncio.sleep(0.05)
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+
+        follower_result = await asyncio.wait_for(follower, timeout=2.0)
+        assert follower_result == persisted_result
+    finally:
+        await engine.dispose()
+
+
+async def test_discard_during_inflight_publish_returns_409_and_preserves_consistency(
+    test_database: str,
+) -> None:
+    tracker = Tracker()
+    in_flight = asyncio.Event()
+    release = asyncio.Event()
+    fail_put = False
+    original_handle = tracker.handle
+
+    async def gated_put(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT" and request.url.path.endswith("/streams/502"):
+            if fail_put:
+                return httpx.Response(502, text="bad gateway")
+            in_flight.set()
+            await release.wait()
+        return await original_handle(request)
+
+    gateway = Keitaro(_settings_for(test_database), transport=httpx.MockTransport(gated_put))
+    async with _test_app_client(test_database, gateway) as (client, engine):
+        fetched = await client.post(
+            "/api/v1/campaigns/101/fetch", headers={"Idempotency-Key": str(uuid4())}
+        )
+        assert fetched.status_code == 200
+        draft = await client.patch(
+            "/api/v1/streams/502/offers",
+            json={
+                "revision": fetched.json()["streams"][1]["revision"],
+                "action": "remove",
+                "offer_id": 12,
+            },
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+        assert draft.status_code == 200
+        rev = draft.json()["revision"]
+
+        push_task = asyncio.create_task(
+            client.post(
+                "/api/v1/streams/502/push",
+                json={"revision": rev},
+                headers={"Idempotency-Key": str(uuid4())},
+            )
+        )
+        await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+        assert _checked_out(engine) == 0
+
+        t0 = time.perf_counter()
+        cancel_resp = await client.post(
+            "/api/v1/streams/502/cancel",
+            json={"revision": rev},
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+        cancel_ms = (time.perf_counter() - t0) * 1000
+        assert cancel_resp.status_code == 409
+        assert (
+            cancel_resp.json()["detail"]
+            == "Публикация потока уже выполняется. Дождитесь завершения публикации."
+        )
+        assert cancel_ms < 50.0
+        assert _checked_out(engine) == 0
+
+        release.set()
+        push_resp = await push_task
+        assert push_resp.status_code == 200
+        assert not push_resp.json()["dirty"]
+
+        # Local state and Keitaro remote state both reflect the published change.
+        local_stream = (await client.get("/api/v1/campaigns/101")).json()["streams"][1]
+        assert not local_stream["dirty"]
+        active_local = [
+            (o["offer_id"], o["share"]) for o in local_stream["offers"] if not o["removed"]
+        ]
+        active_remote = [(o["offer_id"], o["share"]) for o in tracker.streams[502]["offers"]]
+        assert active_local == [(11, 50), (13, 50)]
+        assert active_remote == [(11, 50), (13, 50)]
+
+        # If a subsequent publish fails, the in-flight marker is cleared and cancel works again.
+        next_draft = await client.patch(
+            "/api/v1/streams/502/offers",
+            json={
+                "revision": local_stream["revision"],
+                "action": "add",
+                "offer_id": 14,
+            },
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+        assert next_draft.status_code == 200
+        next_rev = next_draft.json()["revision"]
+
+        fail_put = True
+        failed_push = await client.post(
+            "/api/v1/streams/502/push",
+            json={"revision": next_rev},
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+        assert failed_push.status_code == 502
+
+        after_failure_cancel = await client.post(
+            "/api/v1/streams/502/cancel",
+            json={"revision": next_rev},
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+        assert after_failure_cancel.status_code == 200
+        assert not after_failure_cancel.json()["dirty"]

@@ -28,7 +28,8 @@ class _Flight:
     signature: str
     done: asyncio.Event = field(default_factory=asyncio.Event)
     result: JSON | None = None
-    error: BaseException | None = None
+    error: Exception | None = None
+    cancelled: bool = False
 
 
 @dataclass
@@ -41,6 +42,7 @@ class _LockEntry:
 class _Coordinator:
     flights: dict[str, _Flight] = field(default_factory=dict)
     locks: dict[tuple[str, int], _LockEntry] = field(default_factory=dict)
+    publishing_streams: set[int] = field(default_factory=set)
 
 
 _coordinators: WeakKeyDictionary[asyncio.AbstractEventLoop, _Coordinator] = WeakKeyDictionary()
@@ -56,6 +58,7 @@ def _coordinator() -> _Coordinator:
 
 
 async def _singleflight(
+    factory: async_sessionmaker[AsyncSession],
     key: str,
     signature: str,
     action: Callable[[], Awaitable[JSON]],
@@ -66,6 +69,15 @@ async def _singleflight(
         if existing.signature != signature:
             raise Problem(409, "Idempotency-Key уже использован для другого запроса.")
         await existing.done.wait()
+        if existing.cancelled:
+            async with factory.begin() as session:
+                cached = await _existing_operation(session, key, signature)
+                if cached is not None:
+                    return cached
+            raise Problem(
+                409,
+                "Операция была прервана. Проверьте состояние и повторите запрос.",
+            )
         if existing.error is not None:
             raise existing.error
         assert existing.result is not None
@@ -76,8 +88,11 @@ async def _singleflight(
         result = await action()
         flight.result = result
         return result
-    except BaseException as exc:
+    except Exception as exc:
         flight.error = exc
+        raise
+    except BaseException:
+        flight.cancelled = True
         raise
     finally:
         flights.pop(key, None)
@@ -290,7 +305,7 @@ async def sync_campaign(
                     ),
                 )
 
-    return await _singleflight(key, signature, run)
+    return await _singleflight(factory, key, signature, run)
 
 
 async def _load_stream(
@@ -387,7 +402,7 @@ async def change_offer(
 
                 return await idempotent(session, key, signature, apply)
 
-    return await _singleflight(key, signature, run)
+    return await _singleflight(factory, key, signature, run)
 
 
 async def cancel(session: AsyncSession, stream_id: int, revision: int) -> JSON:
@@ -396,6 +411,30 @@ async def cancel(session: AsyncSession, stream_id: int, revision: int) -> JSON:
         row.offers, row.draft_snapshot = row.draft_snapshot, None
         row.revision += 1
     return present(row)
+
+
+async def discard_draft(
+    factory: async_sessionmaker[AsyncSession],
+    stream_id: int,
+    revision: int,
+    key: str,
+) -> JSON:
+    coord = _coordinator()
+    if stream_id in coord.publishing_streams:
+        raise Problem(409, "Публикация потока уже выполняется. Дождитесь завершения публикации.")
+    signature = digest({"cancel": stream_id, "body": {"revision": revision}})
+    async with _resource_lock("stream_state", stream_id):
+        if stream_id in coord.publishing_streams:
+            raise Problem(
+                409, "Публикация потока уже выполняется. Дождитесь завершения публикации."
+            )
+        async with factory.begin() as session:
+            return await idempotent(
+                session,
+                key,
+                signature,
+                lambda: cancel(session, stream_id, revision),
+            )
 
 
 async def publish(
@@ -410,69 +449,76 @@ async def publish(
 
     async def run() -> JSON:
         async with _resource_lock("stream", stream_id):
-            async with factory.begin() as session:
-                cached = await _existing_operation(session, key, signature)
-                if cached is not None:
-                    return cached
-                row = await _load_stream(session, stream_id, revision, for_update=False)
-                if row.draft_snapshot is None:
+            coord = _coordinator()
+            async with _resource_lock("stream_state", stream_id):
+                coord.publishing_streams.add(stream_id)
+            try:
+                async with factory.begin() as session:
+                    cached = await _existing_operation(session, key, signature)
+                    if cached is not None:
+                        return cached
+                    row = await _load_stream(session, stream_id, revision, for_update=False)
+                    if row.draft_snapshot is None:
 
-                    async def noop() -> JSON:
+                        async def noop() -> JSON:
+                            locked = await locked_stream(session, stream_id, revision)
+                            return present(locked)
+
+                        return await idempotent(session, key, signature, noop)
+                    offers = distribute([Offer.model_validate(x) for x in row.offers])
+                    links = [
+                        RemoteLink(offer_id=x.offer_id, share=x.share, state=x.state)
+                        for x in offers
+                        if not x.removed
+                    ]
+                    desired = fingerprint(links)
+                    campaign_id = row.campaign_id
+                    remote_signature = row.remote_signature
+
+                current = await kt.stream(stream_id)
+                if current.campaign_id != campaign_id or current.schema_name != "landings":
+                    raise Problem(
+                        409, "Кампания или схема потока изменена в Keitaro. Черновик сохранён."
+                    )
+                remote_campaign = await kt.request("GET", f"campaigns/{campaign_id}")
+                require_owned(remote_campaign["name"], settings)
+                # A previous request may have reached Keitaro but lost its response. Reconcile it safely.
+                if fingerprint(current.offers) != desired:
+                    if fingerprint(current.offers) != remote_signature:
+                        raise Problem(
+                            409,
+                            "Офферы или веса изменены в Keitaro. Черновик сохранён; отмените его и выполните Fetch для сверки.",
+                        )
+                    await kt.request(
+                        "PUT",
+                        f"streams/{stream_id}",
+                        json={"offers": [x.model_dump() for x in links]},
+                    )
+                    current = await kt.stream(stream_id)
+                    if fingerprint(current.offers) != desired:
+                        raise Problem(
+                            409,
+                            "Keitaro не подтвердил ожидаемые веса. Черновик сохранён для проверки.",
+                        )
+
+                async with factory.begin() as session:
+
+                    async def commit() -> JSON:
                         locked = await locked_stream(session, stream_id, revision)
+                        if locked.draft_snapshot is None:
+                            raise Problem(
+                                409, "Поток изменён в другой вкладке. Обновите локальное состояние."
+                            )
+                        locked.offers = [x.model_dump() for x in offers]
+                        locked.remote_signature, locked.draft_snapshot = desired, None
+                        locked.revision += 1
                         return present(locked)
 
-                    return await idempotent(session, key, signature, noop)
-                offers = distribute([Offer.model_validate(x) for x in row.offers])
-                links = [
-                    RemoteLink(offer_id=x.offer_id, share=x.share, state=x.state)
-                    for x in offers
-                    if not x.removed
-                ]
-                desired = fingerprint(links)
-                campaign_id = row.campaign_id
-                remote_signature = row.remote_signature
+                    return await idempotent(session, key, signature, commit)
+            finally:
+                coord.publishing_streams.discard(stream_id)
 
-            current = await kt.stream(stream_id)
-            if current.campaign_id != campaign_id or current.schema_name != "landings":
-                raise Problem(
-                    409, "Кампания или схема потока изменена в Keitaro. Черновик сохранён."
-                )
-            remote_campaign = await kt.request("GET", f"campaigns/{campaign_id}")
-            require_owned(remote_campaign["name"], settings)
-            # A previous request may have reached Keitaro but lost its response. Reconcile it safely.
-            if fingerprint(current.offers) != desired:
-                if fingerprint(current.offers) != remote_signature:
-                    raise Problem(
-                        409,
-                        "Офферы или веса изменены в Keitaro. Черновик сохранён; отмените его и выполните Fetch для сверки.",
-                    )
-                await kt.request(
-                    "PUT",
-                    f"streams/{stream_id}",
-                    json={"offers": [x.model_dump() for x in links]},
-                )
-                current = await kt.stream(stream_id)
-                if fingerprint(current.offers) != desired:
-                    raise Problem(
-                        409, "Keitaro не подтвердил ожидаемые веса. Черновик сохранён для проверки."
-                    )
-
-            async with factory.begin() as session:
-
-                async def commit() -> JSON:
-                    locked = await locked_stream(session, stream_id, revision)
-                    if locked.draft_snapshot is None:
-                        raise Problem(
-                            409, "Поток изменён в другой вкладке. Обновите локальное состояние."
-                        )
-                    locked.offers = [x.model_dump() for x in offers]
-                    locked.remote_signature, locked.draft_snapshot = desired, None
-                    locked.revision += 1
-                    return present(locked)
-
-                return await idempotent(session, key, signature, commit)
-
-    return await _singleflight(key, signature, run)
+    return await _singleflight(factory, key, signature, run)
 
 
 async def create_campaign(
