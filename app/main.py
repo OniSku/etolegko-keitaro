@@ -48,6 +48,7 @@ def create_app(settings: Settings | None = None, gateway: Keitaro | None = None)
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.state.engine = engine
     app.state.factory = factory
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]
@@ -187,45 +188,23 @@ def create_app(settings: Settings | None = None, gateway: Keitaro | None = None)
         }
 
     @app.post("/api/v1/campaigns/{campaign_id}/fetch", dependencies=auth)
-    async def fetch(campaign_id: int, session: DB, idempotency_key: Key) -> dict[str, Any]:
-        return await service.idempotent(
-            session,
-            str(idempotency_key),
-            service.digest({"fetch": campaign_id}),
-            lambda: service.sync_campaign(session, kt, config, campaign_id),
-        )
+    async def fetch(campaign_id: int, idempotency_key: Key) -> dict[str, Any]:
+        return await service.sync_campaign(factory, kt, config, campaign_id, str(idempotency_key))
 
     @app.patch("/api/v1/streams/{stream_id}/offers", dependencies=auth)
-    async def edit(
-        stream_id: int, payload: OfferChange, session: DB, idempotency_key: Key
-    ) -> dict[str, Any]:
-        return await service.idempotent(
-            session,
-            str(idempotency_key),
-            service.digest({"edit": stream_id, "body": payload.model_dump()}),
-            lambda: service.change_offer(session, kt, stream_id, payload),
-        )
+    async def edit(stream_id: int, payload: OfferChange, idempotency_key: Key) -> dict[str, Any]:
+        return await service.change_offer(factory, kt, stream_id, payload, str(idempotency_key))
 
     @app.post("/api/v1/streams/{stream_id}/cancel", dependencies=auth)
-    async def discard(
-        stream_id: int, payload: Revision, session: DB, idempotency_key: Key
-    ) -> dict[str, Any]:
-        return await service.idempotent(
-            session,
-            str(idempotency_key),
-            service.digest({"cancel": stream_id, "body": payload.model_dump()}),
-            lambda: service.cancel(session, stream_id, payload.revision),
+    async def discard(stream_id: int, payload: Revision, idempotency_key: Key) -> dict[str, Any]:
+        return await service.discard_draft(
+            factory, stream_id, payload.revision, str(idempotency_key)
         )
 
     @app.post("/api/v1/streams/{stream_id}/push", dependencies=auth)
-    async def push(
-        stream_id: int, payload: Revision, session: DB, idempotency_key: Key
-    ) -> dict[str, Any]:
-        return await service.idempotent(
-            session,
-            str(idempotency_key),
-            service.digest({"push": stream_id, "body": payload.model_dump()}),
-            lambda: service.publish(session, kt, config, stream_id, payload.revision),
+    async def push(stream_id: int, payload: Revision, idempotency_key: Key) -> dict[str, Any]:
+        return await service.publish(
+            factory, kt, config, stream_id, payload.revision, str(idempotency_key)
         )
 
     @app.get("/api/v1/operations/{key}", dependencies=auth)
